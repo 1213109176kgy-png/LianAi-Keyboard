@@ -141,6 +141,11 @@ class KnowledgeIntegrationTest {
         assertEquals(1, requests.size)
         assertTrue(image.withKnowledge(snapshot.copy(failed = true), polisher).isFailure)
         assertEquals(1, requests.size)
+        val styled = image.withKnowledge(KnowledgeSnapshot(null, "", "", emptyList()), polisher, "幽默，简短自然")
+        assertTrue(styled.isSuccess)
+        assertEquals(2, requests.size)
+        assertTrue(requests.last().contains("幽默，简短自然"))
+        assertTrue(requests.last().contains("这是我方回复，不是对方原话"))
     }
 
     @Test fun markdownRendersHeadingsListsQuotesCodeTablesAndPreservesEditableSource() {

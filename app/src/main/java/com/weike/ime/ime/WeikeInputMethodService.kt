@@ -115,7 +115,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     private lateinit var clipboardManager: ClipboardManager
     @Volatile private var cloudApiSettings = CloudApiSettings()
     private var replyPrompt = AppSettingsRepository.DEFAULT_REPLY_PROMPT
-    private var polishRelation = "通用"
+    private var polishRelation = "心动对象"
     private var relationPrompts = AppSettingsRepository.DEFAULT_RELATION_PROMPTS
     private var polishDraft = ""
     private var polishCursor = 0
@@ -131,6 +131,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     private var aiRequestVersion = 0L
     private var aiResultGuard: (() -> Boolean)? = null
     private fun invalidateKnowledgeResults() {
+        editingReplyStyle = false
         aiRequestVersion++
         aiResultGuard = null
         knowledgeSnapshot = null
@@ -312,6 +313,9 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     private val renderFrameCallback = Choreographer.FrameCallback {
         renderPending = false
         if (::keyboard.isInitialized) {
+            keyboard.activeReplyStyle = if (mode == KeyboardMode.VOICE) activePolishStyle else activeReplyStyle
+            keyboard.activePolishRelation = polishRelation
+            keyboard.setReplyStyleEditing(editingReplyStyle)
             keyboard.update(
                 mode, voiceState, style, pinyinBuffer, pinyinCandidates,
                 englishBuffer, englishCandidates, predictionCandidates, rawTranscript, sensitiveField, hapticStrength,
@@ -335,7 +339,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
                 ACTION_IMAGE_PICKED -> {
                     val uri = intent.data ?: pendingImageUri
                     pendingImageUri = null
-                    uri?.let(::handlePickedImage)
+                    uri?.let { handlePickedImage(it, replyStyleInstruction) }
                 }
             }
         }
@@ -1066,6 +1070,10 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     }
 
     override fun selectMode(mode: KeyboardMode) {
+        if (editingReplyStyle) {
+            finishReplyStyleEditing()
+            if (mode == KeyboardMode.ASK) return
+        }
         if (mode == KeyboardMode.TEXT) {
             toggleTextKeyboard()
             return
@@ -1487,7 +1495,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
         }
     }
 
-    private fun handlePickedImage(uri: android.net.Uri) {
+    private fun handlePickedImage(uri: android.net.Uri, style: String = "") {
         if (sensitiveField) return
         // 广播与选图页关闭后的 onStartInput/onStartInputView 回调之间没有固定顺序：
         // 标记必须先于一切早退设置，两处生命周期回调里都会按它恢复帮你回。
@@ -1556,7 +1564,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
             val materialGuard = { visionGuard() && !snapshot.failed && knowledgeStore.isCurrent(snapshot) }
             aiResultGuard = materialGuard
             val finalResult = visionResult.fold(
-                onSuccess = { it.withKnowledge(snapshot, polisher) },
+                onSuccess = { it.withKnowledge(snapshot, polisher, style) },
                 onFailure = { Result.failure(it) }
             )
             finalResult
@@ -1617,15 +1625,56 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
                 return@withModelAccess
             }
             replySource = content
-            generateReplyOptions()
+            generateReplyOptions(replyStyleInstruction)
         }
     }
 
+    private var activePolishStyle = "幽默"
+    private val humorousStyleInstruction = "轻松幽默，有趣但不冒犯，不油腻"
+    private var polishStyleInstruction = humorousStyleInstruction
+    private var activeReplyStyle = "幽默"
+    private var replyStyleInstruction = humorousStyleInstruction
+    private var editingReplyStyle = false
+
     override fun regenerateReplyOptions() {
-        if (mode != KeyboardMode.ASK) return
-        // 剪贴板分析的结果走文本重新生成；截图识别的结果重新识别同一张图
-        if (replySource.isNotBlank()) generateReplyOptions()
-        else lastVisionUri?.let { handlePickedImage(it) }
+        if (mode !in listOf(KeyboardMode.ASK, KeyboardMode.VOICE) || sensitiveField || replyLoading || polishLoading) return
+        editingReplyStyle = true
+        render()
+    }
+
+    private fun finishReplyStyleEditing() {
+        editingReplyStyle = false
+        render()
+    }
+
+    override fun cancelReplyStyle() = finishReplyStyleEditing()
+
+    override fun generateReplyStyle(style: String) {
+        if (!editingReplyStyle || mode !in listOf(KeyboardMode.ASK, KeyboardMode.VOICE) || sensitiveField) return
+        val instructions = mapOf(
+            "通用" to "自然得体，贴合当前关系和语境",
+            "幽默" to humorousStyleInstruction,
+            "温柔" to "温柔体贴，先接住对方的情绪",
+            "直接" to "直接清楚地表达想法，不绕弯",
+            "高冷" to "克制淡定，有分寸，不贬低对方",
+            "俏皮" to "轻快俏皮，适度打趣，口语自然",
+            "暧昧" to "轻度暧昧，表达好感，符合当前关系，不施压",
+            "真诚" to "真诚坦率，表达真实感受，不夸大承诺",
+            "简短" to "简短自然，用一句精炼的话回应"
+        )
+        val instruction = instructions[style] ?: return
+        if (mode == KeyboardMode.VOICE) {
+            activePolishStyle = style
+            polishStyleInstruction = if (style == "通用") "" else instruction
+            finishReplyStyleEditing()
+            return
+        }
+        activeReplyStyle = style
+        replyStyleInstruction = instruction
+        if (replyOptions.isEmpty()) { finishReplyStyleEditing(); return }
+        editingReplyStyle = false
+        if (replySource.isNotBlank()) generateReplyOptions(instruction)
+        else lastVisionUri?.let { handlePickedImage(it, instruction) }
     }
 
     override fun selectReplyOption(text: String) {
@@ -1644,7 +1693,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
         render()
     }
 
-    private fun generateReplyOptions() {
+    private fun generateReplyOptions(style: String = "") {
         val source = replySource.trim()
         if (source.isBlank()) return
         val (snapshot, guard) = prepareKnowledge(source)
@@ -1660,7 +1709,8 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
         voiceState = VoiceUiState.Idle
         render()
         serviceScope.launch {
-            polisher.suggestRepliesWithKnowledge(source, snapshot.prompt()).onSuccess {
+            val request = if (style.isBlank()) source else "对方原话：\n$source\n\n用户本轮生成要求：$style\n请按以上要求生成三条我方回复，不虚构事实。"
+            polisher.suggestRepliesWithKnowledge(request, snapshot.prompt()).onSuccess {
                 if (!guard()) { render(); return@onSuccess }
                 knowledgeSnapshot = snapshot
                 replyLoading = false
@@ -1687,8 +1737,10 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     }
 
     override fun setPolishRelation(relation: String) {
+
         invalidateKnowledgeResults()
-        polishRelation = relation.takeIf { it in setOf("通用", "心动对象", "恋人", "朋友", "客户", "上司", "同事", "家人") } ?: "通用"
+        polishRelation = relation.takeIf { it in setOf("通用", "心动对象", "恋人", "朋友", "客户", "上司", "同事", "家人") } ?: "心动对象"
+        render()
     }
 
     override fun setPolishCursor(index: Int) {
@@ -1748,8 +1800,9 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
             polishOptions = emptyList()
             aiGuide = null
             render()
+            val reference = listOf(snapshot.prompt(), polishStyleInstruction.takeIf { it.isNotBlank() }?.let { "本轮改写风格：$it。保留原意。" }.orEmpty()).filter { it.isNotBlank() }.joinToString("\n")
             serviceScope.launch {
-                polisher.suggestPolishesWithKnowledge(source, polishRelation, snapshot.prompt()).onSuccess { options ->
+                polisher.suggestPolishesWithKnowledge(source, polishRelation, reference).onSuccess { options ->
                     if (!guard()) { render(); return@onSuccess }
                     knowledgeSnapshot = snapshot
                     polishLoading = false

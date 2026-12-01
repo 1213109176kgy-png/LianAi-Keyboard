@@ -1027,15 +1027,7 @@ class MainActivity : AppCompatActivity() {
             }, LinearLayout.LayoutParams(dp(20), dp(20)))
         })
 
-        if (sessionUser != null) {
-            addView(section("账号设置"))
-            addView(card().apply {
-                addView(actionRow("修改密码", "验证旧密码后设置新密码", icon = R.drawable.ic_lucide_shield_check) {
-                    showChangePasswordDialog()
-                })
-            })
-        }
-        addView(section("订阅"))
+        addView(section("账号与订阅"))
         addView(card().apply {
             addView(
                 actionRow(
@@ -1044,6 +1036,11 @@ class MainActivity : AppCompatActivity() {
                     icon = R.drawable.ic_lucide_zap
                 ) { showPage(Page.SUBSCRIPTION) }
             )
+            addDivider(this)
+            addView(actionRow("账号设置", if (sessionUser != null) "修改密码、退出登录" else "登录后管理账号",
+                icon = R.drawable.ic_lucide_shield_check) {
+                if (sessionUser == null) showLoginDialog() else showAccountSettingsDialog()
+            })
         })
         addView(section("功能与设置"))
         addView(card().apply {
@@ -2530,6 +2527,20 @@ class MainActivity : AppCompatActivity() {
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         return dialog
+    }
+
+    private fun showAccountSettingsDialog() {
+        themedDialog("账号设置", "管理当前登录账号") { body, dialog ->
+            body.addView(actionRow("修改密码", "验证旧密码后设置新密码", icon = R.drawable.ic_lucide_shield_check) {
+                dialog.dismiss()
+                showChangePasswordDialog()
+            })
+            addDivider(body)
+            body.addView(actionRow("退出登录", "退出当前账号", icon = R.drawable.ic_lucide_chevron_right) {
+                dialog.dismiss()
+                confirmLogout()
+            })
+        }.show()
     }
 
     private fun showChangePasswordDialog() {

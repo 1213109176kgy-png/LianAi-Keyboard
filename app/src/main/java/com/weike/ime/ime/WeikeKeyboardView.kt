@@ -64,6 +64,8 @@ interface KeyboardActions {
     fun screenshotReply()
     fun selectReplyOption(text: String)
     fun regenerateReplyOptions()
+    fun cancelReplyStyle() {}
+    fun generateReplyStyle(style: String) {}
     fun dismissReplyOptions()
     fun clearPolishDraft()
     fun polishCurrentText()
@@ -206,6 +208,33 @@ class WeikeKeyboardView(
     // All pointers, including the first one, are tracked independently. The old
     // implementation tracked only secondary pointers, so lifting the first finger
     // before the second silently discarded its key.
+    private class TypingTap(val target: TouchTarget) {
+        var accepted: Boolean? = null
+    }
+    private val typingTaps = ArrayDeque<TypingTap>()
+    private val typingPointers = mutableMapOf<Int, TypingTap>()
+
+    private fun trackTypingTap(pointerId: Int, target: TouchTarget) {
+        if (!target.typingKey) return
+        val tap = TypingTap(target)
+        typingTaps.addLast(tap)
+        typingPointers[pointerId] = tap
+    }
+
+    private fun finishTypingTap(pointerId: Int, accepted: Boolean): Boolean {
+        val tap = typingPointers.remove(pointerId) ?: return false
+        tap.accepted = accepted
+        drainTypingTaps()
+        return true
+    }
+
+    private fun drainTypingTaps() {
+        while (typingTaps.firstOrNull()?.accepted != null) {
+            val tap = typingTaps.removeFirst()
+            if (tap.accepted == true) tap.target.action()
+        }
+    }
+
     private val secondaryTouches = mutableMapOf<Int, TouchTarget>()
     private val cancelledSecondaryTouches = mutableSetOf<Int>()
     private val pressedPointers = mutableMapOf<Int, RectF>()
@@ -266,7 +295,8 @@ class WeikeKeyboardView(
     private var quickPasteProgress = 0f
     private var quickPasteRenderText = ""
     private var quickPasteMotionStartedAt = 0L
-    private var selectedRelation = 0
+    var activePolishRelation = "通用"
+    private var polishRelationEditing = false
     private var polishDraft = ""
     private var polishCursor = 0
     private var draftLayout: StaticLayout? = null
@@ -300,6 +330,14 @@ class WeikeKeyboardView(
     private var polishOptions: List<String> = emptyList()
     private var polishLoading = false
     private var replyOptions: List<String> = emptyList()
+    private val expandedReplies = mutableSetOf<Int>()
+    private var replyStyleEditing = false
+    var activeReplyStyle = "通用"
+    private var chosenReplyStyle = "通用"
+    fun setReplyStyleEditing(editing: Boolean) {
+        if (editing && !replyStyleEditing) chosenReplyStyle = activeReplyStyle
+        replyStyleEditing = editing
+    }
     private var replyLoading = false
     // "reply"/"polish": the matching AI path failed and the user should be
     // pointed at subscription/model setup instead of fabricated content.
@@ -502,6 +540,11 @@ class WeikeKeyboardView(
         this.polishCursor = polishCursor.coerceIn(0, polishDraft.length)
         this.polishOptions = polishOptions
         this.polishLoading = polishLoading
+        if (this.replyOptions != replyOptions) {
+            expandedReplies.clear()
+            answerScrollY = 0f
+        }
+        if (mode != KeyboardMode.VOICE) polishRelationEditing = false
         this.replyOptions = replyOptions
         this.replyLoading = replyLoading
         this.replyEmotion = replyEmotion
@@ -698,7 +741,7 @@ class WeikeKeyboardView(
             KeyboardMode.TEXT -> drawKeyboard(canvas, true)
             else -> drawKeyboard(canvas, mode == KeyboardMode.PINYIN)
         }
-        if (!sensitive && mode in listOf(KeyboardMode.ASK, KeyboardMode.VOICE) &&
+        if ((if (mode == KeyboardMode.ASK) replyOptions.isNotEmpty() else polishOptions.isNotEmpty()) && !replyStyleEditing && !polishRelationEditing && !sensitive && mode in listOf(KeyboardMode.ASK, KeyboardMode.VOICE) &&
             (voiceState == VoiceUiState.Idle || voiceState is VoiceUiState.Error)) {
             val selector = knowledgeFooterBounds?.let { space ->
                 if (mode == KeyboardMode.ASK) RectF(space)
@@ -900,7 +943,13 @@ class WeikeKeyboardView(
     private fun drawVoice(canvas: Canvas) {
         voiceSendTarget = null
         val state = voiceState
-        if (mode == KeyboardMode.ASK && (replyLoading || replyOptions.isNotEmpty())) {
+        if (mode == KeyboardMode.VOICE && (replyStyleEditing || polishRelationEditing)) {
+            val card = RectF(dp(5), dp(58), width - dp(5), contentBottom() - dp(10))
+            rounded(canvas, card, dp(16), cardBg)
+            drawReplyStylePage(canvas, card)
+            return
+        }
+        if (mode == KeyboardMode.ASK && (replyStyleEditing || replyLoading || replyOptions.isNotEmpty())) {
             drawReplyRecommendations(canvas)
             return
         }
@@ -1115,6 +1164,10 @@ class WeikeKeyboardView(
     private fun drawReplyRecommendations(canvas: Canvas) {
         val card = RectF(dp(5), dp(58), width - dp(5), contentBottom() - dp(10))
         rounded(canvas, card, dp(16), cardBg)
+        if (replyStyleEditing) {
+            drawReplyStylePage(canvas, card)
+            return
+        }
         if (replyLoading) {
             gradientRounded(canvas, RectF(width / 2f - dp(50), card.top + dp(65), width / 2f + dp(50), card.top + dp(165)), dp(50), Color.rgb(255, 137, 184), Color.rgb(255, 151, 126))
             label(canvas, "✨", width / 2f, card.top + dp(126), 32f, Color.WHITE, Paint.Align.CENTER, true)
@@ -1129,21 +1182,53 @@ class WeikeKeyboardView(
             RectF(emotion.left + dp(45), emotion.top, emotion.right, emotion.bottom),
             14f, Color.rgb(255, 137, 126))
         label(canvas, "AI推荐回复（点击使用）", card.left + dp(14), card.top + dp(91), 12f, accent, Paint.Align.LEFT)
+        val viewport = RectF(card.left + dp(14), card.top + dp(104), card.right - dp(14), card.bottom - dp(53))
+        answerViewport = RectF(viewport)
+        val textPaint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = sp(13); color = white }
+        val layouts = replyOptions.take(3).map { option ->
+            StaticLayout.Builder.obtain(option, 0, option.length, textPaint, (viewport.width() - dp(66)).toInt().coerceAtLeast(1)).build()
+        }
+        val heights = layouts.mapIndexed { index, layout -> if (index in expandedReplies) maxOf(dp(63), layout.height + dp(24)) else dp(63) }
+        answerMaxScroll = (heights.sum() + dp(12) * (heights.size - 1) - viewport.height()).coerceAtLeast(0f)
+        answerScrollY = answerScrollY.coerceIn(0f, answerMaxScroll)
+        val saved = canvas.save()
+        canvas.clipRect(viewport)
+        var rowTop = viewport.top - answerScrollY
         replyOptions.take(3).forEachIndexed { index, option ->
-            val top = card.top + dp(104) + index * dp(75)
-            val box = RectF(card.left + dp(14), top, card.right - dp(14), top + dp(63))
+            val box = RectF(viewport.left, rowTop, viewport.right, rowTop + heights[index])
+            rowTop = box.bottom + dp(12)
+            if (box.bottom <= viewport.top || box.top >= viewport.bottom) return@forEachIndexed
             rounded(canvas, box, dp(14), cardOptionBg)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = dp(1)
             paint.color = cardStroke
             canvas.drawRoundRect(box, dp(14), dp(14), paint)
             paint.style = Paint.Style.FILL
-            leftClippedLabel(canvas, option, RectF(box.left + dp(12), box.top, box.right - dp(12), box.bottom), 13f, white)
-            target(box, hapticFeedback = HapticFeedbackConstants.CONFIRM) { actions.selectReplyOption(option) }
+            val long = layouts[index].lineCount > 1
+            val arrow = RectF(box.right - dp(44), box.top, box.right, minOf(box.bottom, box.top + dp(63)))
+            if (index in expandedReplies) {
+                val textSave = canvas.save()
+                canvas.translate(box.left + dp(12), box.top + dp(12))
+                layouts[index].draw(canvas)
+                canvas.restoreToCount(textSave)
+            } else leftClippedLabel(canvas, option, RectF(box.left + dp(12), box.top, arrow.left, box.bottom), 13f, white)
+            val use = RectF(box.left, maxOf(box.top, viewport.top), if (long) arrow.left else box.right, minOf(box.bottom, viewport.bottom))
+            target(use, hapticFeedback = HapticFeedbackConstants.CONFIRM) { actions.selectReplyOption(option) }
+            if (long) {
+                val iconSave = canvas.save()
+                if (index in expandedReplies) canvas.rotate(180f, arrow.centerX(), arrow.centerY())
+                lucide(canvas, R.drawable.ic_lucide_chevron_down, arrow.centerX(), arrow.centerY(), dp(18), muted)
+                canvas.restoreToCount(iconSave)
+                if (arrow.intersect(viewport)) target(arrow) {
+                    if (!expandedReplies.add(index)) expandedReplies.remove(index)
+                    invalidate()
+                }
+            }
         }
+        canvas.restoreToCount(saved)
         val retry = RectF(card.left + dp(14), card.bottom - dp(45), card.centerX() - dp(8), card.bottom - dp(8))
         knowledgeFooterBounds = RectF(card.centerX() + dp(8), retry.top, card.right - dp(14), retry.bottom)
-        centeredLabel(canvas, "重新分析", retry, 12f, accent, Paint.Align.CENTER)
+        centeredLabel(canvas, "换个风格 · $activeReplyStyle", retry, 12f, accent, Paint.Align.CENTER)
         target(retry, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) { actions.regenerateReplyOptions() }
         drawReplyClose(canvas, card)
     }
@@ -1153,6 +1238,45 @@ class WeikeKeyboardView(
         rounded(canvas, close, dp(18), cardSoftBg)
         label(canvas, "×", close.centerX(), close.centerY() + dp(6), 22f, accent, Paint.Align.CENTER)
         target(close, hapticFeedback = HapticFeedbackConstants.GESTURE_END) { actions.dismissReplyOptions() }
+    }
+
+    private fun drawReplyStylePage(canvas: Canvas, card: RectF) {
+        val choosingRelation = mode == KeyboardMode.VOICE && polishRelationEditing
+        label(canvas, if (choosingRelation) "聊天对象" else "自定义生成", card.left + dp(18), card.top + dp(32), 17f, white, Paint.Align.LEFT, true)
+        label(canvas, if (choosingRelation) "选择你要和谁说话" else "选一种语气，让回复更像你", card.left + dp(18), card.top + dp(59), 12f, muted, Paint.Align.LEFT)
+        val close = RectF(card.right - dp(48), card.top + dp(10), card.right - dp(10), card.top + dp(48))
+        rounded(canvas, close, dp(19), cardSoftBg)
+        lucide(canvas, R.drawable.ic_lucide_x, close.centerX(), close.centerY(), dp(18), accent)
+        target(close) { if (choosingRelation) { polishRelationEditing = false; invalidate() } else actions.cancelReplyStyle() }
+        val styles = if (choosingRelation) polishRelations else listOf("通用", "幽默", "温柔", "直接", "高冷", "俏皮", "暧昧", "真诚", "简短")
+        val notes = listOf("自然得体", "轻松有趣", "体贴暖心", "清楚坦率", "克制淡定", "活泼打趣", "适度心动", "走心真实", "一句到位")
+        val gap = dp(10)
+        val left = card.left + dp(18)
+        val cellWidth = (card.width() - dp(36) - gap * 2) / 3
+        val buttonTop = card.bottom - dp(62)
+        val gridTop = card.top + dp(82)
+        val rowHeight = minOf(dp(72), ((buttonTop - dp(16) - gridTop - gap * 2) / 3).coerceAtLeast(dp(42)))
+        styles.forEachIndexed { index, style ->
+            val x = left + (index % 3) * (cellWidth + gap)
+            val y = gridTop + (index / 3) * (rowHeight + gap)
+            val box = RectF(x, y, x + cellWidth, y + rowHeight)
+            val selected = chosenReplyStyle == style
+            if (selected) gradientRounded(canvas, box, dp(14), Color.rgb(255, 107, 157), Color.rgb(255, 160, 122))
+            else rounded(canvas, box, dp(14), cardSoftBg)
+            label(canvas, style, box.centerX(), box.centerY() + dp(if (choosingRelation) 5 else -2), 14f, if (selected) Color.WHITE else white, Paint.Align.CENTER, selected)
+            if (!choosingRelation) label(canvas, notes[index], box.centerX(), box.centerY() + dp(17), 10f, if (selected) Color.WHITE else muted, Paint.Align.CENTER)
+            target(box) { chosenReplyStyle = style; invalidate() }
+        }
+        val generate = RectF(left, buttonTop, card.right - dp(18), card.bottom - dp(16))
+        gradientRounded(canvas, generate, dp(18), Color.rgb(255, 107, 157), Color.rgb(255, 160, 122))
+        centeredLabel(canvas, if (choosingRelation) "确认对象 · $chosenReplyStyle" else if (mode == KeyboardMode.VOICE || replyOptions.isEmpty()) "确认风格 · $chosenReplyStyle" else "重新生成 · $chosenReplyStyle", generate, 14f, Color.WHITE, Paint.Align.CENTER)
+                target(generate) {
+            if (choosingRelation) {
+                polishRelationEditing = false
+                actions.setPolishRelation(chosenReplyStyle)
+                invalidate()
+            } else actions.generateReplyStyle(chosenReplyStyle)
+        }
     }
 
     private fun drawAnswer(canvas: Canvas, question: String, answer: String, streaming: Boolean) {
@@ -1275,32 +1399,56 @@ class WeikeKeyboardView(
         bottomRow(canvas, top + (keyHeight + gap) * 4, keyHeight, pinyin, letterWidth)
     }
 
+    private fun drawSelector(canvas: Canvas, box: RectF, title: String, value: String) {
+        rounded(canvas, box, dp(12), cardSoftBg)
+        val baseline = box.centerY() + dp(4)
+        label(canvas, title, box.left + dp(9), baseline, 11f, muted, Paint.Align.LEFT)
+        val arrowX = box.right - dp(12)
+        val valueRight = arrowX - dp(9)
+        val valueWidth = (valueRight - box.left - dp(68)).coerceAtLeast(dp(18))
+        val valuePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = sp(12) }
+        val caption = android.text.TextUtils.ellipsize(value, valuePaint, valueWidth, android.text.TextUtils.TruncateAt.END)
+        label(canvas, caption.toString(), valueRight, baseline, 12f, accent, Paint.Align.RIGHT)
+        lucide(canvas, R.drawable.ic_lucide_chevron_down, arrowX, box.centerY(), dp(10), accent)
+    }
+
     private fun drawReplyPrompt(canvas: Canvas, error: String?) {
         val card = RectF(dp(12), dp(66), width - dp(12), contentBottom() - keyboardBottomReserve() - dp(12))
         rounded(canvas, card, dp(16), cardBg)
         label(canvas, "帮你回", card.left + dp(18), card.top + dp(34), 17f, white, Paint.Align.LEFT, true)
         label(canvas, "复制对方的话，AI帮你分析并生成回复", card.left + dp(18), card.top + dp(60), 13f, muted, Paint.Align.LEFT)
 
-        val button = RectF(card.left + dp(16), card.top + dp(82), card.right - dp(16), card.top + dp(132))
+        val left = card.left + dp(16)
+        val right = card.right - dp(16)
+        val mid = (left + right) / 2f
+        val styleBox = RectF(left, card.top + dp(80), mid - dp(5), card.top + dp(122))
+        val knowledgeBox = RectF(mid + dp(5), styleBox.top, right, styleBox.bottom)
+        drawSelector(canvas, styleBox, "回复风格", activeReplyStyle)
+        drawSelector(canvas, knowledgeBox, "参考知识库", if (knowledgeLabel == "未选择知识库") "不使用" else knowledgeLabel.removeSuffix("知识库"))
+
+        target(styleBox) { actions.regenerateReplyOptions() }
+        target(knowledgeBox) { actions.chooseKnowledge() }
+
+        val button = RectF(card.left + dp(16), card.top + dp(134), card.right - dp(16), card.top + dp(180))
         rounded(canvas, button, dp(16), accent)
         label(canvas, "+  粘贴TA的话", button.centerX(), button.centerY() + dp(5), 15f, Color.WHITE, Paint.Align.CENTER, true)
         target(button, hapticFeedback = HapticFeedbackConstants.CONFIRM) { actions.analyzeClipboardReply() }
 
         if (screenshotReplyEnabled) {
-            val shotButton = RectF(card.left + dp(16), button.bottom + dp(14), card.right - dp(16), button.bottom + dp(62))
+            val shotButton = RectF(card.left + dp(16), button.bottom + dp(10), card.right - dp(16), button.bottom + dp(54))
             rounded(canvas, shotButton, dp(16), cardOptionBg)
             paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(1); paint.color = accent
             canvas.drawRoundRect(shotButton, dp(16).toFloat(), dp(16).toFloat(), paint)
             paint.style = Paint.Style.FILL
-            label(canvas, "📷  截图识别回复", shotButton.centerX(), shotButton.centerY() + dp(5), 14f, accent, Paint.Align.CENTER, true)
+            label(canvas, "📷  从截图读取聊天", shotButton.centerX(), shotButton.centerY() + dp(5), 14f, accent, Paint.Align.CENTER, true)
             target(shotButton, hapticFeedback = HapticFeedbackConstants.CONFIRM) { actions.screenshotReply() }
 
             val tipAreaTop = shotButton.bottom
-            val tip = error?.takeIf { it.isNotBlank() } ?: "没有TA的原话？直接截聊天图，AI识别后帮你回"
+            val tip = error?.takeIf { it.isNotBlank() } ?: ""
             val tipColor = if (error.isNullOrBlank()) muted else accent
             label(canvas, tip, card.centerX(), tipAreaTop + dp(28), 12f, tipColor, Paint.Align.CENTER)
         } else {
-            val tip = error?.takeIf { it.isNotBlank() } ?: "复制微信或短信中的消息后，点击上方按钮"
+            val tip = error?.takeIf { it.isNotBlank() } ?: ""
             val tipColor = if (error.isNullOrBlank()) muted else accent
             label(canvas, tip, card.centerX(), button.bottom + dp(34), 12f, tipColor, Paint.Align.CENTER)
         }
@@ -1423,7 +1571,7 @@ class WeikeKeyboardView(
         // beside confirmed text so typing never appears to vanish before a pick.
         val cursor = polishCursor.coerceIn(0, polishDraft.length)
         val visibleDraft = polishDraft.substring(0, cursor) + pinyinBuffer + polishDraft.substring(cursor)
-        val draftText = visibleDraft.ifBlank { error?.takeIf { it.isNotBlank() } ?: "输入你想说的话，AI帮你优化" }
+        val draftText = visibleDraft.ifBlank { error?.takeIf { it.isNotBlank() } ?: if (replyStyleEditing) "输入回复风格，例如：幽默一点，简短自然" else "输入你想说的话，AI帮你优化" }
         val editor = RectF(card.left + dp(15), card.top + dp(8), card.right - dp(15), card.top + dp(48))
         draftViewport = editor
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1456,7 +1604,7 @@ class WeikeKeyboardView(
         canvas.restore()
         val action = RectF(card.right - dp(82), card.top + dp(50), card.right - dp(12), card.top + dp(80))
         gradientRounded(canvas, action, dp(15), Color.rgb(255, 183, 205), Color.rgb(255, 155, 154))
-        label(canvas, "✨ 优化", action.centerX(), action.centerY() + dp(4), 12f, Color.WHITE, Paint.Align.CENTER, true)
+        label(canvas, if (replyStyleEditing) "✨ 生成" else "✨ 优化", action.centerX(), action.centerY() + dp(4), 12f, Color.WHITE, Paint.Align.CENTER, true)
         target(action, hapticFeedback = HapticFeedbackConstants.CONFIRM) { actions.polishCurrentText() }
         if (polishDraft.isNotEmpty() || pinyinBuffer.isNotEmpty()) {
             val clear = RectF(action.left - dp(70), action.top, action.left - dp(8), action.bottom)
@@ -1474,35 +1622,30 @@ class WeikeKeyboardView(
             )
         }
 
-        label(canvas, "对方是你的", card.left + dp(15), card.top + dp(101), 11f, Color.rgb(214, 142, 157), Paint.Align.LEFT)
-        val chipTop = card.top + dp(108)
-        val chipGap = dp(7)
-        val chipWidth = dp(52)
-        val viewport = RectF(card.left + dp(8), chipTop, card.right - dp(8), chipTop + dp(30))
-        polishRelationViewport = viewport
-        val contentWidth = dp(15) + polishRelations.size * chipWidth + (polishRelations.size - 1) * chipGap + dp(15)
-        polishRelationMaxScroll = (contentWidth - viewport.width()).coerceAtLeast(0f)
-        polishRelationScrollX = polishRelationScrollX.coerceIn(0f, polishRelationMaxScroll)
-        canvas.save()
-        canvas.clipRect(viewport)
-        polishRelations.forEachIndexed { index, relation ->
-            val left = card.left + dp(15) + index * (chipWidth + chipGap) - polishRelationScrollX
-            val chip = RectF(left, chipTop, left + chipWidth, chipTop + dp(28))
-            if (index == selectedRelation) gradientRounded(canvas, chip, dp(12), Color.rgb(255, 107, 157), Color.rgb(255, 160, 122))
-            else {
-                rounded(canvas, chip, dp(12), cardSoftBg)
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = dp(1)
-                paint.color = cardStroke
-                canvas.drawRoundRect(chip, dp(12), dp(12), paint)
-                paint.style = Paint.Style.FILL
+        val gap = dp(7)
+        val left = card.left + dp(10)
+        val selectorWidth = (card.width() - dp(20) - gap * 2) / 3
+        val knowledge = if (knowledgeLabel == "未选择知识库") "不使用" else knowledgeLabel.removeSuffix("知识库")
+        listOf("聊天对象" to activePolishRelation, "话术风格" to activeReplyStyle, "参考知识库" to knowledge)
+            .forEachIndexed { index, (title, value) ->
+                val x = left + index * (selectorWidth + gap)
+                val box = RectF(x, card.top + dp(85), x + selectorWidth, card.top + dp(134))
+                rounded(canvas, box, dp(12), cardSoftBg)
+                label(canvas, title, box.left + dp(9), box.top + dp(17), 10f, muted, Paint.Align.LEFT)
+                leftClippedLabel(canvas, value, RectF(box.left, box.top + dp(18), box.right - dp(23), box.bottom), 12f, accent)
+                lucide(canvas, R.drawable.ic_lucide_chevron_down, box.right - dp(12), box.top + dp(33), dp(10), accent)
+                target(box) {
+                    when (index) {
+                        0 -> {
+                            chosenReplyStyle = activePolishRelation
+                            polishRelationEditing = true
+                            invalidate()
+                        }
+                        1 -> actions.regenerateReplyOptions()
+                        else -> actions.chooseKnowledge()
+                    }
+                }
             }
-            label(canvas, relation, chip.centerX(), chip.centerY() + dp(4), 10f, if (index == selectedRelation) Color.WHITE else accent, Paint.Align.CENTER, index == selectedRelation)
-            if (chip.right > viewport.left && chip.left < viewport.right) target(chip, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) {
-                selectedRelation = index; actions.setPolishRelation(relation); invalidate()
-            }
-        }
-        canvas.restore()
         if (showSpellingRow()) {
             drawSpellingRow(canvas)
             candidates(canvas, pinyinCandidates, "", onPick = actions::chooseCandidate)
@@ -2599,7 +2742,7 @@ class WeikeKeyboardView(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            spellingTouch = showSpellingRow() && event.y >= spellingRowTop() && event.y < spellingRowTop() + spellingRowHeight()
+            spellingTouch = showSpellingRow() && (!(pinyinBuffer.endsWith("\u2026") || pinyinBuffer.endsWith("...")) || event.x < width - dp(58)) && event.y >= spellingRowTop() && event.y < spellingRowTop() + spellingRowHeight()
             if (spellingTouch) {
                 spellingDownX = event.x
                 spellingStartScroll = spellingScroll
@@ -2625,6 +2768,8 @@ class WeikeKeyboardView(
             MotionEvent.ACTION_DOWN -> {
                 // A new gesture must not inherit a cancelled/dragged pointer
                 // from an earlier candidate or relation-strip gesture.
+                typingTaps.clear()
+                typingPointers.clear()
                 secondaryTouches.clear()
                 cancelledSecondaryTouches.clear()
                 pressedPointers.clear()
@@ -2685,6 +2830,7 @@ class WeikeKeyboardView(
                 activeTarget = hit
                 primaryPointerId = event.getPointerId(0)
                 if (hit != null) {
+                    trackTypingTap(primaryPointerId, hit)
                     secondaryTouches[primaryPointerId] = hit
                     pressedPointers[primaryPointerId] = hit.box
                     dispatchPressFeedback(primaryPointerId, hit)
@@ -2708,6 +2854,7 @@ class WeikeKeyboardView(
                 val pointerId = event.getPointerId(pointerIndex)
                 val hit = findTouchTarget(event.getX(pointerIndex), event.getY(pointerIndex))
                 if (hit != null) {
+                    trackTypingTap(pointerId, hit)
                     secondaryTouches[pointerId] = hit
                     pressedPointers[pointerId] = hit.box
                     dispatchPressFeedback(pointerId, hit)
@@ -2831,7 +2978,8 @@ class WeikeKeyboardView(
                         invalidate()
                         return true
                     }
-                    if (active != null && !hitsWithSlop(active.box, event.x, event.y)) {
+                    val primaryIndex = event.findPointerIndex(primaryPointerId)
+                    if (active != null && primaryIndex >= 0 && !hitsWithSlop(active.box, event.getX(primaryIndex), event.getY(primaryIndex))) {
                         activeTargetCancelled = true
                         pressedBox = null
                         pressedPointers.remove(primaryPointerId)
@@ -2848,7 +2996,9 @@ class WeikeKeyboardView(
                 val target = secondaryTouches.remove(pointerId)
                 val cancelled = cancelledSecondaryTouches.remove(pointerId) ||
                     (pointerId == primaryPointerId && activeTargetCancelled)
-                if (target != null && !cancelled && hitsWithSlop(target.box, event.getX(pointerIndex), event.getY(pointerIndex)) &&
+                val released = target != null && !cancelled && hitsWithSlop(target.box, event.getX(pointerIndex), event.getY(pointerIndex))
+                val handledTypingTap = finishTypingTap(pointerId, released)
+                if (!handledTypingTap && target != null && released &&
                     (!target.repeat || actions.canBackspace())) {
                     if (pointerId == primaryPointerId && longPressTriggered) {
                         target.releaseAction?.invoke()
@@ -2968,9 +3118,10 @@ class WeikeKeyboardView(
                 val cancelled = cancelledSecondaryTouches.remove(pointerId) || activeTargetCancelled
                 val releasedOnOriginalTarget = !cancelled && active?.let { hitsWithSlop(it.box, event.x, event.y) } == true
                 postDelayed({ pressedBox = null; invalidate() }, 32L)
-                if (longPressTriggered) {
+                val handledTypingTap = finishTypingTap(pointerId, releasedOnOriginalTarget)
+                if (!handledTypingTap && longPressTriggered) {
                     active?.releaseAction?.invoke()
-                } else if (releasedOnOriginalTarget && (!active!!.repeat || actions.canBackspace())) {
+                } else if (!handledTypingTap && releasedOnOriginalTarget && (!active!!.repeat || actions.canBackspace())) {
                     active?.action?.invoke()
                 }
                 activeTarget = null
@@ -2978,6 +3129,8 @@ class WeikeKeyboardView(
                 primaryPointerId = MotionEvent.INVALID_POINTER_ID
                 longPressVoiceBox = null
                 animateHoldOverlay(show = false)
+                typingTaps.clear()
+                typingPointers.clear()
                 secondaryTouches.clear()
                 cancelledSecondaryTouches.clear()
                 pressedPointers.clear()
@@ -3002,6 +3155,8 @@ class WeikeKeyboardView(
                 primaryPointerId = MotionEvent.INVALID_POINTER_ID
                 longPressVoiceBox = null
                 animateHoldOverlay(show = false)
+                typingTaps.clear()
+                typingPointers.clear()
                 secondaryTouches.clear()
                 cancelledSecondaryTouches.clear()
                 pressedPointers.clear()
@@ -3146,27 +3301,35 @@ class WeikeKeyboardView(
         val top = spellingRowTop()
         val compact = mode == KeyboardMode.PINYIN || mode == KeyboardMode.VOICE
         val rowHeight = spellingRowHeight()
+        val showReset = pinyinBuffer.endsWith("\u2026") || pinyinBuffer.endsWith("...")
+        val spellingRight = width.toFloat() - if (showReset) dp(58) else 0f
         val options = listOf("") + spellingOptions
         paint.textSize = sp(if (compact) 12 else 15)
         paint.typeface = Typeface.DEFAULT
         val widths = options.map { maxOf(dp(46), paint.measureText(it.ifBlank { "全部" }) + dp(24)) }
-        spellingMaxScroll = (widths.sum() + dp(8) - width).coerceAtLeast(0f)
+        spellingMaxScroll = (widths.sum() + dp(8) - spellingRight).coerceAtLeast(0f)
         spellingScroll = spellingScroll.coerceIn(0f, spellingMaxScroll)
         var left = dp(4) - spellingScroll
         canvas.save()
-        canvas.clipRect(0f, top, width.toFloat(), top + rowHeight)
+        canvas.clipRect(0f, top, spellingRight, top + rowHeight)
         options.forEachIndexed { index, spelling ->
             val box = RectF(left, top + dp(if (compact) 1 else 4), left + widths[index], top + rowHeight - dp(if (compact) 1 else 3))
             left = box.right
-            if (box.right > 0 && box.left < width) {
+            if (box.right > 0 && box.left < spellingRight) {
                 if (spelling == selectedSpelling) rounded(canvas, box, dp(10), tabBackground)
                 label(canvas, spelling.ifBlank { "全部" }, box.centerX(), box.centerY() + dp(if (compact) 4 else 5), if (compact) 12f else 15f,
                     if (spelling == selectedSpelling) accent else muted, Paint.Align.CENTER, spelling == selectedSpelling)
-                val hit = RectF(box).apply { intersect(0f, top, width.toFloat(), top + dp(40)) }
+                val hit = RectF(box).apply { intersect(0f, top, spellingRight, top + rowHeight) }
                 target(hit) { actions.choosePinyinSpelling(spelling) }
             }
         }
         canvas.restore()
+        if (showReset) {
+            val reset = RectF(spellingRight + dp(3), top + dp(1), width - dp(4), top + rowHeight - dp(1))
+            rounded(canvas, reset, dp(10), cardSoftBg)
+            centeredLabel(canvas, "重输", reset, 12f, accent, Paint.Align.CENTER)
+            target(reset) { actions.clearComposition() }
+        }
     }
     private fun superSayKeyboardTop(): Float = dp(210) + (if (mode == KeyboardMode.VOICE) keyboardInputExtraHeight() else 0f)
 

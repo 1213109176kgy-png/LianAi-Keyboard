@@ -105,6 +105,30 @@ class KeyboardTouchRegressionTest {
         }
     }
 
+    @Test fun replyArrowExpandsAndCollapsesWithoutInsertingReply() = withKeyboard { f ->
+        val longReply = "这是一条需要完整阅读的长回复，展开后所有文字都应该自动换行显示。".repeat(30)
+        f.view.update(mode = KeyboardMode.ASK, replyOptions = listOf(longReply, "短回复", "另一条回复"))
+        f.redraw()
+        val x = f.view.width - 41 * f.density
+        val y = 193 * f.density
+        fun tap() {
+            f.event(MotionEvent.ACTION_DOWN, Triple(0, x, y))
+            f.event(MotionEvent.ACTION_UP, Triple(0, x, y))
+            f.redraw()
+        }
+        val expanded = f.view.javaClass.getDeclaredField("expandedReplies").apply { isAccessible = true }
+        tap()
+        assertTrue((expanded.get(f.view) as Set<*>).contains(0))
+        assertTrue(!f.actionCalls.contains("selectReplyOption"))
+        val maxScroll = f.view.javaClass.getDeclaredField("answerMaxScroll").apply { isAccessible = true }
+        assertTrue(maxScroll.getFloat(f.view) > 0)
+        tap()
+        assertTrue((expanded.get(f.view) as Set<*>).isEmpty())
+        f.view.update(replyOptions = listOf("新生成的回复"))
+        f.redraw()
+        assertTrue((expanded.get(f.view) as Set<*>).isEmpty())
+    }
+
     @Test fun superSayComposingCandidatesFitBetweenRelationsAndKeys() = withKeyboard { f ->
         for (level in listOf(-3, 0, 3)) {
             f.view.update(mode = KeyboardMode.VOICE, pinyinNineKey = true, pinyinReady = true,
@@ -116,11 +140,11 @@ class KeyboardTouchRegressionTest {
             f.redraw()
             fun rect(name: String) = f.view.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(f.view) as RectF
             val candidates = rect("candidateStrip")
-            val relations = rect("polishRelationViewport")
+            val selectorsBottom = 194f * f.density
             val firstKey = f.key("2")
-            assertTrue("Candidates must be below relations", candidates.top > relations.bottom)
+            assertTrue("Candidates must be below relations", candidates.top > selectorsBottom)
             assertTrue("Candidates must not overlap keys", candidates.bottom <= firstKey.top + 1)
-            assertTrue("No large gap below spelling", candidates.top - relations.bottom < 50 * f.density)
+            assertTrue("No large gap below spelling", candidates.top - selectorsBottom < 50 * f.density)
             if (level == 0) f.snapshot("polish-composing-fixed.png")
             f.actionCalls.clear()
             val pick = Triple(0, 20 * f.density, candidates.centerY())
@@ -303,10 +327,11 @@ class KeyboardTouchRegressionTest {
             assertEquals(originalTabHeight, (tabs.get(f.view) as RectF).height(), .1f)
             val space = f.view.javaClass.getDeclaredField("knowledgeFooterBounds").apply { isAccessible = true }.get(f.view) as RectF?
             val footerY = space?.centerY() ?: (f.view.height - 30f * f.density)
+            val knowledge = Triple(0, f.view.width * .82f, 170f * f.density)
             f.actionCalls.clear()
-            f.event(MotionEvent.ACTION_DOWN, Triple(0, f.view.width / 2f, footerY))
-            f.event(MotionEvent.ACTION_UP, Triple(0, f.view.width / 2f, footerY))
-            assertTrue("Footer should open knowledge selection", "chooseKnowledge" in f.actionCalls)
+            f.event(MotionEvent.ACTION_DOWN, knowledge)
+            f.event(MotionEvent.ACTION_UP, knowledge)
+            assertTrue("Inline selector should open knowledge selection", "chooseKnowledge" in f.actionCalls)
             if (mode == KeyboardMode.VOICE) {
                 for ((x, expected) in listOf(40f * f.density to "switchInputMethod", (f.view.width - 40f * f.density) to "toggleDictation")) {
                     f.actionCalls.clear()
@@ -379,13 +404,18 @@ class KeyboardTouchRegressionTest {
         assertEquals("23".repeat(60), f.codes.joinToString(""))
     }
 
-    @Test fun secondFingerCanLiftBeforeFirstWithoutLosingEitherKey() = withKeyboard { f ->
-        val a = f.point(3, f.key("2")); val b = f.point(9, f.key("3"))
-        f.event(MotionEvent.ACTION_DOWN, a)
-        f.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), a, b)
-        f.event(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), a, b)
-        f.event(MotionEvent.ACTION_UP, a)
-        assertEquals(listOf("3", "2"), f.codes)
+    @Test fun rolloverPreservesPressOrderForEveryNineKeyLetter() = withKeyboard { f ->
+        val keys = ('2'..'9').associateWith { f.key(it.toString()) }
+        for ((first, a) in keys) for ((second, b) in keys) {
+            val down = f.point(3, a)
+            val next = f.point(9, b)
+            f.event(MotionEvent.ACTION_DOWN, down)
+            f.event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), down, next)
+            f.event(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), down, next)
+            f.event(MotionEvent.ACTION_UP, down)
+            assertEquals(listOf(first.toString(), second.toString()), f.codes)
+            f.codes.clear()
+        }
     }
 
     @Test fun clearDragOutsideAndSystemCancelDoNotInsertThenNextTapWorks() = withKeyboard { f ->
