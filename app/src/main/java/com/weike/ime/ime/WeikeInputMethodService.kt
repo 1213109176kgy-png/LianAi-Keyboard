@@ -1105,18 +1105,6 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
         }
     }
 
-    override fun returnToNineKeyPinyin() {
-        if (sensitiveField) return
-        chineseKeyboardLayout = ChineseKeyboardLayout.NINE_KEY
-        finishCompositionThen { applyMode(KeyboardMode.PINYIN) }
-        serviceScope.launch(Dispatchers.Default) {
-            runCatching { pinyinDecoder.selectChineseKeyboardLayout(ChineseKeyboardLayout.NINE_KEY) }
-        }
-        serviceScope.launch(Dispatchers.IO) {
-            runCatching { container.settings.saveChineseKeyboardLayout(ChineseKeyboardLayout.NINE_KEY) }
-        }
-    }
-
     override fun closeKeyboard() {
         if (dictationActive) stopDictation(commit = true)
         if (voiceState != VoiceUiState.Idle || activeVoiceMode != null || rawTranscript.isNotBlank()) {
@@ -2701,6 +2689,10 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     }
 
     override fun typeEnglishLetter(value: String) {
+        if (mode == KeyboardMode.VOICE) {
+            typeEnglish(value)
+            return
+        }
         resetDoubleSpacePeriod()
         autoPunctuationPending = false
         clearPredictions()
@@ -2850,7 +2842,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
             englishCandidates = EnglishCandidateEngine.candidates(englishBuffer)
             updateComposingText(englishBuffer)
             render()
-        } else if (mode == KeyboardMode.VOICE && polishDraft.isNotEmpty()) {
+        } else if (mode == KeyboardMode.VOICE) {
             val edit = DraftEditor.deleteBefore(polishDraft, polishCursor)
             polishDraft = edit.text
             polishCursor = edit.cursor
@@ -2863,7 +2855,7 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
 
     override fun canBackspace(): Boolean {
         if ((mode == KeyboardMode.PINYIN || mode == KeyboardMode.VOICE) && (pinyinRawBuffer.isNotEmpty() || pendingPinyinMutations > 0)) return true
-        if (mode == KeyboardMode.VOICE && polishDraft.isNotEmpty()) return true
+        if (mode == KeyboardMode.VOICE) return polishCursor > 0
         if (mode == KeyboardMode.ENGLISH && englishBuffer.isNotEmpty()) return true
         val connection = currentInputConnection ?: return false
         return connection.getSelectedText(0)?.isNotEmpty() == true ||
@@ -2918,6 +2910,10 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     }
 
     override fun enter() {
+        if (mode == KeyboardMode.VOICE) {
+            newline()
+            return
+        }
         if (mode == KeyboardMode.PINYIN && (pinyinRawBuffer.isNotBlank() || pendingPinyinMutations > 0)) {
             enqueueAfterPendingPinyin { commitRawPinyin() }
         } else {
@@ -2957,6 +2953,15 @@ class WeikeInputMethodService : InputMethodService(), KeyboardActions {
     }
 
     override fun newline() {
+        if (mode == KeyboardMode.VOICE) {
+            if (pinyinRawBuffer.isNotBlank() || pendingPinyinMutations > 0) {
+                enqueueAfterPendingPinyin {
+                    commitCurrentPinyin()
+                    typeEnglish("\n")
+                }
+            } else typeEnglish("\n")
+            return
+        }
         finishCompositionThen { currentInputConnection?.commitText("\n", 1) }
     }
 

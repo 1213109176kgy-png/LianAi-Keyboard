@@ -43,7 +43,6 @@ enum class KeyboardMode { VOICE, ASK, TEXT, ENGLISH, PINYIN, CLIPBOARD, SYMBOLS 
 interface KeyboardActions {
     fun chooseKnowledge() {}
     fun selectMode(mode: KeyboardMode)
-    fun returnToNineKeyPinyin()
     fun toggleVoice()
     fun toggleDictation()
     /** 长按空格等推杆式入口：按下开始，松开由 [finishDictation] 结束。 */
@@ -138,6 +137,7 @@ class WeikeKeyboardView(
     private var pinyinStatus = ""
     private var pinyinNineKey = false
     private var nineKeyNumberPad = false
+    private var polishSymbolsVisible = false
     private var symbolsUseEnglish = false
     private var nineKeySymbols: List<String> = emptyList()
     private var candidateScrollX = 0f
@@ -480,7 +480,10 @@ class WeikeKeyboardView(
         val modeChanged = this.mode != targetMode
         val optionsChanged = this.availableModes != normalizedModes
         val targetIndicator = topModeFor(targetMode, normalizedModes).let(normalizedModes::indexOf).coerceAtLeast(0).toFloat()
-        if (modeChanged) requestLayout()
+        if (modeChanged) {
+            polishSymbolsVisible = false
+            requestLayout()
+        }
         val previousState = this.voiceState
         val oldActive = isActive(previousState)
         this.mode = targetMode
@@ -516,7 +519,9 @@ class WeikeKeyboardView(
         this.pinyinNineKey = pinyinNineKey
         this.symbolsUseEnglish = symbolsUseEnglish
         this.enterLabel = enterLabel
-        if (targetMode != KeyboardMode.ENGLISH) capsLock = false
+        if (modeChanged || (targetMode != KeyboardMode.ENGLISH && (targetMode != KeyboardMode.VOICE || superSayPinyin))) {
+            capsLock = false
+        }
         this.nineKeySymbols = nineKeySymbols
         this.keyboardTheme = keyboardTheme
         this.showCloseButton = showCloseButton
@@ -669,7 +674,15 @@ class WeikeKeyboardView(
         }
         // Remove the old 24dp slider allowance instead of stretching the keys
         // into the reclaimed strip. Key sizes and touch spacing stay unchanged.
-        val desired = (base - dp(24) + keyboardInputExtraHeight() + dp(keyboardHeightLevel * 18) + dp(keyboardBottomOffsetLevel * 8)).toInt()
+        val compactKeyRows = when {
+            isLandscape() -> 0
+            mode == KeyboardMode.ENGLISH -> 5
+            mode == KeyboardMode.VOICE && !(superSayPinyin && pinyinNineKey) -> 5
+            mode == KeyboardMode.PINYIN && !pinyinNineKey -> 5
+            else -> 0
+        }
+        val removedFooter = if (mode == KeyboardMode.SYMBOLS || polishSymbolsVisible) dp(58) else 0f
+        val desired = (base - removedFooter - dp(24 + compactKeyRows * 10) + keyboardInputExtraHeight() + dp(keyboardHeightLevel * 18) + dp(keyboardBottomOffsetLevel * 8)).toInt()
         setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), resolveSize(desired, heightMeasureSpec))
     }
 
@@ -1347,39 +1360,7 @@ class WeikeKeyboardView(
     }
 
     private fun drawKeyboard(canvas: Canvas, pinyin: Boolean) {
-        if (pinyin && pinyinNineKey) {
-            drawNineKeyKeyboard(canvas, standardKeyboardTop())
-            return
-        }
-        if (!pinyin) {
-            drawEnglishKeyboard(canvas, dp(62))
-            return
-        }
-        val top = standardKeyboardTop()
-        val gap = dp(6)
-        val keyHeight = (contentBottom() - top - dp(8) - keyboardBottomReserve() - gap * 4) / 5f
-        val edge = dp(5)
-        val letterWidth = (width - edge * 2 - dp(4) * 9) / 10f
-        numberRow(canvas, top, keyHeight, edge, letterWidth)
-        letters(canvas, "qwertyuiop", top + keyHeight + gap, keyHeight, pinyin, edge, letterWidth)
-        val secondWidth = letterWidth * 9 + dp(4) * 8
-        letters(canvas, "asdfghjkl", top + (keyHeight + gap) * 2, keyHeight, pinyin, (width - secondWidth) / 2f, letterWidth)
-        thirdRow(canvas, top + (keyHeight + gap) * 3, keyHeight, pinyin, letterWidth)
-        bottomRow(canvas, top + (keyHeight + gap) * 4, keyHeight, pinyin, letterWidth)
-    }
-
-    private fun drawEnglishKeyboard(canvas: Canvas, top: Float) {
-        val gap = dp(7)
-        val edge = dp(5)
-        val bottomActionHeight = dp(58)
-        val keyHeight = (contentBottom() - top - gap - keyboardBottomReserve() - bottomActionHeight - gap * 3) / 4f
-        val letterWidth = (width - edge * 2 - gap * 9) / 10f
-        letters(canvas, "qwertyuiop", top, keyHeight, false, edge, letterWidth)
-        val secondWidth = letterWidth * 9 + gap * 8
-        letters(canvas, "asdfghjkl", top + keyHeight + gap, keyHeight, false, (width - secondWidth) / 2f, letterWidth)
-        thirdRow(canvas, top + (keyHeight + gap) * 2, keyHeight, false, letterWidth)
-        englishBottomRow(canvas, top + (keyHeight + gap) * 3, keyHeight, letterWidth)
-        drawQwertyBottomActions(canvas, top + keyHeight * 4 + gap * 4, edge)
+        drawKeyboardFrom(canvas, standardKeyboardTop(), pinyin)
     }
 
     private fun drawKeyboardFrom(canvas: Canvas, top: Float, pinyin: Boolean) {
@@ -1646,8 +1627,14 @@ class WeikeKeyboardView(
                     }
                 }
             }
+        if (polishSymbolsVisible) {
+            drawSymbols(canvas, superSayKeyboardTop())
+            return
+        }
         if (showSpellingRow()) {
             drawSpellingRow(canvas)
+        }
+        if (showSpellingRow() || showPolishCandidates()) {
             candidates(canvas, pinyinCandidates, "", onPick = actions::chooseCandidate)
         }
         drawKeyboardFrom(canvas, superSayKeyboardTop(), superSayPinyin)
@@ -1659,7 +1646,7 @@ class WeikeKeyboardView(
             val x = inset + index * (keyWidth + gap)
             val box = RectF(x, y, x + keyWidth, y + h)
             key(canvas, box)
-            centeredLabel(canvas, character.toString(), box, 18f, white, Paint.Align.CENTER)
+            centeredLabel(canvas, character.toString(), box, qwertyKeyTextSize(), white, Paint.Align.CENTER)
             target(box, keySound = true, previewLabel = character.toString()) { actions.typeEnglish(character.toString()) }
         }
     }
@@ -1729,7 +1716,7 @@ class WeikeKeyboardView(
             centeredLabel(canvas, "+%=", symbolMore, 18f, white, Paint.Align.CENTER)
             target(symbolMore, hapticFeedback = null) {
                 punctuationStripVisible = false
-                openSymbols(KeyboardSymbols.NUMERIC, "返回数字")
+                openSymbols(KeyboardSymbols.NUMERIC, "123")
             }
 
             plainInputKey(1, 1, "4")
@@ -1741,7 +1728,7 @@ class WeikeKeyboardView(
             centeredLabel(canvas, "更多", more, 18f, white, Paint.Align.CENTER)
             target(more, hapticFeedback = null) {
                 punctuationStripVisible = false
-                openSymbols(KeyboardSymbols.NUMERIC, "返回数字")
+                openSymbols(KeyboardSymbols.NUMERIC, "123")
             }
 
             val english = cell(0, 2)
@@ -1759,7 +1746,7 @@ class WeikeKeyboardView(
 
             val enter = cell(4, 2, rowSpan = 2)
             rounded(canvas, enter, dp(9), if (isPressed(enter)) pressedKey else accent)
-            centeredLabel(canvas, enterLabel, enter, 18f, Color.WHITE, Paint.Align.CENTER)
+            centeredLabel(canvas, if (mode == KeyboardMode.VOICE) "换行" else enterLabel, enter, 18f, Color.WHITE, Paint.Align.CENTER)
             target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
 
             val emoji = cell(0, 3)
@@ -1830,7 +1817,7 @@ class WeikeKeyboardView(
         centeredLabel(canvas, "符", symbolMore, 18f, white, Paint.Align.CENTER)
         target(symbolMore, hapticFeedback = null) {
             punctuationStripVisible = false
-            openSymbols(KeyboardSymbols.CHINESE, "返回拼音")
+            openSymbols(KeyboardSymbols.CHINESE, "拼")
         }
 
         letterKey(1, 1, "GHI", "4")
@@ -1862,7 +1849,7 @@ class WeikeKeyboardView(
 
         val enter = cell(4, 2, rowSpan = 2)
         rounded(canvas, enter, dp(9), if (isPressed(enter)) pressedKey else accent)
-        centeredLabel(canvas, enterLabel, enter, 18f, Color.WHITE, Paint.Align.CENTER)
+        centeredLabel(canvas, if (mode == KeyboardMode.VOICE) "换行" else enterLabel, enter, 18f, Color.WHITE, Paint.Align.CENTER)
         target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
 
         val emoji = cell(0, 3)
@@ -1931,7 +1918,7 @@ class WeikeKeyboardView(
         if (spellingHeight > 0) drawSpellingRow(canvas)
         val y = when {
             mode == KeyboardMode.VOICE -> spellingRowTop() + spellingRowHeight() + dp(1)
-            mode == KeyboardMode.PINYIN && pinyinNineKey && spellingHeight > 0 -> spellingHeight + dp(1)
+            mode == KeyboardMode.PINYIN && spellingHeight > 0 -> spellingHeight + dp(1)
             else -> dp(11) + spellingHeight
         }
         val textSize = (18 + candidateTextSizeLevel * 2).toFloat()
@@ -2173,13 +2160,13 @@ class WeikeKeyboardView(
     }
 
     private fun letters(canvas: Canvas, chars: String, y: Float, h: Float, pinyin: Boolean, inset: Float, keyWidth: Float) {
-        val gap = dp(if (mode == KeyboardMode.ENGLISH) 7 else 4)
+        val gap = dp(4)
         chars.forEachIndexed { index, character ->
             val x = inset + index * (keyWidth + gap)
             val box = RectF(x, y, x + keyWidth, y + h)
             key(canvas, box)
             val output = if (pinyin || uppercase) character.uppercaseChar().toString() else character.toString()
-            centeredLabel(canvas, output, box, keyLetterSize(if (mode == KeyboardMode.ENGLISH) 18f else if (pinyin || uppercase) 23f else 25f), white, Paint.Align.CENTER)
+            centeredLabel(canvas, output, box, qwertyKeyTextSize(), white, Paint.Align.CENTER)
             target(box, keySound = true, previewLabel = output) {
                 if (pinyin) actions.typePinyin(character.toString()) else {
                     actions.typeEnglishLetter(output)
@@ -2194,8 +2181,8 @@ class WeikeKeyboardView(
     }
 
     private fun thirdRow(canvas: Canvas, y: Float, h: Float, pinyin: Boolean, keyWidth: Float) {
-        val gap = dp(if (mode == KeyboardMode.ENGLISH) 7 else 4)
-        val side = if (mode == KeyboardMode.ENGLISH) (width - dp(10) - keyWidth * 7 - gap * 8) / 2f else dp(43)
+        val gap = dp(4)
+        val side = dp(43)
         val delete = side
         val chars = "zxcvbnm"
         val rowWidth = side + delete + keyWidth * chars.length + gap * (chars.length + 1)
@@ -2231,7 +2218,7 @@ class WeikeKeyboardView(
             val box = RectF(x, y, x + keyWidth, y + h)
             key(canvas, box)
             val output = if (pinyin || uppercase) character.uppercaseChar().toString() else character.toString()
-            centeredLabel(canvas, output, box, keyLetterSize(if (mode == KeyboardMode.ENGLISH) 18f else if (pinyin || uppercase) 23f else 25f), white, Paint.Align.CENTER)
+            centeredLabel(canvas, output, box, qwertyKeyTextSize(), white, Paint.Align.CENTER)
             target(box, keySound = true, previewLabel = output) {
                 if (pinyin) actions.typePinyin(character.toString()) else {
                     actions.typeEnglishLetter(output)
@@ -2286,12 +2273,12 @@ class WeikeKeyboardView(
         rounded(canvas, enter, dp(10), if (isPressed(enter)) pressedKey else accent)
         centeredLabel(canvas, "符", number, 16f, white, Paint.Align.CENTER)
         lucide(canvas, R.drawable.ic_lucide_smile, emoji.centerX(), emoji.centerY(), dp(22), white)
-        centeredLabel(canvas, "中/EN", language, 12f, white, Paint.Align.CENTER)
+        centeredLabel(canvas, if (pinyin) "中/EN" else "EN/中", language, 12f, white, Paint.Align.CENTER)
         centeredLabel(canvas, "恋爱键盘", space, 14f, muted, Paint.Align.CENTER)
         centeredLabel(canvas, if (pinyin) "\u62fc" else "EN", RectF(space.right - dp(32), space.top, space.right - dp(6), space.bottom), 12f, muted, Paint.Align.CENTER)
-        centeredLabel(canvas, enterLabel, enter, 14f, Color.WHITE, Paint.Align.CENTER)
+        centeredLabel(canvas, if (mode == KeyboardMode.VOICE) "换行" else enterLabel, enter, 14f, Color.WHITE, Paint.Align.CENTER)
         target(number, hapticFeedback = null) {
-            openSymbols(if (pinyin) KeyboardSymbols.CHINESE else KeyboardSymbols.ENGLISH, if (pinyin) "返回拼音" else "返回英文")
+            openSymbols(if (pinyin) KeyboardSymbols.CHINESE else KeyboardSymbols.ENGLISH, if (pinyin) "拼" else "EN")
         }
         target(emoji, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) {
             emojiPanel = true; candidateExpanded = false; invalidate()
@@ -2301,57 +2288,16 @@ class WeikeKeyboardView(
         target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
     }
 
-    private fun englishBottomRow(canvas: Canvas, y: Float, h: Float, keyWidth: Float) {
-        val gap = dp(7)
-        val edge = dp(5)
-        val numberWidth = keyWidth * 1.5f + gap / 2f
-        val emojiWidth = numberWidth
-        val enterWidth = keyWidth * 2 + gap
-        val number = RectF(edge, y, edge + numberWidth, y + h)
-        val emoji = RectF(number.right + gap, y, number.right + gap + emojiWidth, y + h)
-        val enter = RectF(width - edge - enterWidth, y, width - edge, y + h)
-        val space = RectF(emoji.right + gap, y, enter.left - gap, y + h)
-        rounded(canvas, number, dp(10), if (isPressed(number)) pressedKey else specialKey)
-        key(canvas, emoji)
-        key(canvas, space)
-        rounded(canvas, enter, dp(10), if (isPressed(enter)) pressedKey else accent)
-        centeredLabel(canvas, "符", number, 18f, white, Paint.Align.CENTER)
-        lucide(canvas, R.drawable.ic_lucide_smile, emoji.centerX(), emoji.centerY(), dp(22), white)
-        centeredLabel(canvas, "空格", space, 18f, white, Paint.Align.CENTER)
-        centeredLabel(canvas, enterLabel.lowercase(), enter, 18f, Color.WHITE, Paint.Align.CENTER)
-        target(number, hapticFeedback = null) {
-            openSymbols(KeyboardSymbols.ENGLISH, "返回英文")
-        }
-        target(emoji, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) {
-            emojiPanel = true; candidateExpanded = false; invalidate()
-        }
-        target(space, keySound = true, longPressAction = { actions.startDictation() }, releaseAction = { actions.finishDictation() }) { actions.pressTextSpace(false) }
-        target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
-    }
-
-    private fun drawQwertyBottomActions(canvas: Canvas, top: Float, edge: Float) {
-        val actionTop = top
-        val touchBottom = top + dp(58)
-        val iconY = (actionTop + touchBottom) / 2f
-        val actionWidth = (width - edge * 2 - dp(7) * 4) / 5f
-        val switchKeyboard = RectF(edge, actionTop, edge + dp(116), touchBottom)
-        lucide(canvas, R.drawable.ic_lucide_chevron_left, switchKeyboard.left + dp(16), iconY, dp(24), muted)
-        label(canvas, if (mode == KeyboardMode.SYMBOLS) symbolReturnLabel ?: if (symbolsUseEnglish) "返回英文" else "返回拼音" else "返回拼音", switchKeyboard.left + dp(34), iconY + dp(5), 14f, muted, Paint.Align.LEFT)
-        target(switchKeyboard, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) {
-            if (mode == KeyboardMode.SYMBOLS) actions.toggleSymbols() else actions.returnToNineKeyPinyin()
-        }
-
-        val voice = RectF(width - edge - actionWidth, actionTop, width - edge, touchBottom)
-        if (mode == KeyboardMode.VOICE) knowledgeFooterBounds = RectF(switchKeyboard.right + dp(8), actionTop, voice.left - dp(8), touchBottom)
-        drawDictationMic(canvas, voice.centerX(), iconY)
-        target(voice, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) { actions.toggleDictation() }
-    }
-
     private fun toggleTextLanguage() {
         if (mode == KeyboardMode.VOICE) {
             // Super Say owns an editor inside this view. Switching its keyboard
             // language must not replace the active top-level tab.
+            actions.clearComposition()
             superSayPinyin = !superSayPinyin
+            capsLock = false
+            uppercase = false
+            lastShiftTapAt = 0L
+            requestLayout()
             candidateExpanded = false
             emojiPanel = false
             invalidate()
@@ -2375,14 +2321,19 @@ class WeikeKeyboardView(
 
     private fun openSymbols(page: Int, returnLabel: String) {
         symbolsPage = page
-        symbolReturnLabel = if (mode == KeyboardMode.VOICE) "返回超会说" else returnLabel
-        actions.toggleSymbols()
+        symbolReturnLabel = returnLabel
+        if (mode == KeyboardMode.VOICE) {
+            if (pinyinBuffer.isNotBlank()) actions.pressTextSpace(true)
+            candidateExpanded = false
+            polishSymbolsVisible = true
+            requestLayout()
+            invalidate()
+        } else actions.toggleSymbols()
     }
 
-    private fun drawSymbols(canvas: Canvas) {
-        val top = dp(62)
+    private fun drawSymbols(canvas: Canvas, top: Float = dp(62)) {
         val gap = dp(7)
-        val keyHeight = (contentBottom() - top - gap - keyboardBottomReserve() - dp(58) - gap * 3) / 4f
+        val keyHeight = (contentBottom() - top - gap - keyboardBottomReserve() - gap * 3) / 4f
         val edge = dp(5)
         val symbolWidth = (width - edge * 2 - dp(7) * 9) / 10f
         // Main keyboard symbol pages follow the common mobile "123" -> "#+=" flow.
@@ -2400,8 +2351,19 @@ class WeikeKeyboardView(
         val delete = RectF(enter.left - dp(7) - deleteWidth, y, enter.left - dp(7), y + keyHeight)
         // 符号分组翻页器：一个宽键划三个点击区，‹ 上一组 / 页码 / › 下一组，
         // 首尾循环。页码告知共几组与当前位置，符号本身自解释，无需文字说明。
-        val pager = RectF(edge, y, edge + controlWidth + dp(7) + pageKeyWidth, y + keyHeight)
+        val back = RectF(edge, y, edge + dp(42), y + keyHeight)
+        val pagerLeft = back.right + gap
+        val pager = RectF(pagerLeft, y, pagerLeft + controlWidth + dp(7) + pageKeyWidth, y + keyHeight)
         val space = RectF(pager.right + dp(7), y, delete.left - dp(7), y + keyHeight)
+        rounded(canvas, back, dp(10), if (isPressed(back)) pressedKey else specialKey)
+        centeredLabel(canvas, symbolReturnLabel ?: if (symbolsUseEnglish) "EN" else "拼", back, 14f, white, Paint.Align.CENTER)
+        target(back, hapticFeedback = HapticFeedbackConstants.CONTEXT_CLICK) {
+            if (polishSymbolsVisible) {
+                polishSymbolsVisible = false
+                requestLayout()
+                invalidate()
+            } else actions.toggleSymbols()
+        }
         key(canvas, pager)
         key(canvas, space)
         key(canvas, delete)
@@ -2425,8 +2387,11 @@ class WeikeKeyboardView(
         }
         target(space, keySound = true) { actions.typeEnglish(" ") }
         target(delete, repeat = true, keySound = true) { actions.backspace() }
-        target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
-        drawQwertyBottomActions(canvas, top + keyHeight * 4 + gap * 4, edge)
+        if (polishSymbolsVisible) {
+            target(enter, keySound = true) { actions.typeEnglish("\n") }
+        } else {
+            target(enter, keySound = true, longPressAction = { actions.newline() }) { actions.enter() }
+        }
     }
 
     private fun symbolsRow(
@@ -3277,22 +3242,26 @@ class WeikeKeyboardView(
             }
         }.getOrNull()
     }
+    private fun qwertyKeyTextSize(): Float = keyLetterSize(16f)
+
     private fun keyLetterSize(size: Float): Float = if (isLandscape()) size * .8f else size
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     private fun standardKeyboardTop(): Float = (if (!pinyinReady && !pinyinNineKey) dp(70) else dp(62)) + (if (mode == KeyboardMode.PINYIN) keyboardInputExtraHeight() else 0f)
-    private fun showSpellingRow(): Boolean = (mode == KeyboardMode.PINYIN || (mode == KeyboardMode.VOICE && superSayPinyin)) && pinyinNineKey && pinyinBuffer.isNotBlank() && spellingOptions.isNotEmpty()
+    private fun showSpellingRow(): Boolean = (mode == KeyboardMode.PINYIN || (mode == KeyboardMode.VOICE && superSayPinyin)) && pinyinBuffer.isNotBlank() && spellingOptions.isNotEmpty()
+    private fun showPolishCandidates(): Boolean =
+        mode == KeyboardMode.VOICE && superSayPinyin && pinyinBuffer.isNotBlank() && pinyinCandidates.isNotEmpty()
+
     private fun spellingRowHeight(): Float = if (!showSpellingRow()) 0f else dp(22)
 
     private fun keyboardInputExtraHeight(): Float = when {
         // Fit spelling + candidates inside the normal header. Reserve extra
         // height only for enlarged candidate fonts, independent of composition,
         // so an idle keyboard has no empty spelling band and keys never jump.
-        mode == KeyboardMode.PINYIN && pinyinNineKey ->
+        mode == KeyboardMode.PINYIN && (pinyinNineKey || showSpellingRow()) ->
             (dp(25) + maxOf(dp(37), sp(34 + candidateTextSizeLevel * 2)) - dp(62)).coerceAtLeast(0f)
-        !showSpellingRow() -> 0f
-        mode == KeyboardMode.VOICE -> spellingRowHeight() + dp(1) + maxOf(dp(37), sp(34 + candidateTextSizeLevel * 2)) + dp(6)
-        else -> dp(40)
+        mode == KeyboardMode.VOICE && (showSpellingRow() || showPolishCandidates()) -> spellingRowHeight() + dp(1) + maxOf(dp(37), sp(34 + candidateTextSizeLevel * 2)) + dp(6)
+        else -> 0f
     }
 
     private fun spellingRowTop(): Float = if (mode == KeyboardMode.VOICE) dp(210) else 0f
@@ -3351,8 +3320,10 @@ class WeikeKeyboardView(
         val offset = layout.getOffsetForHorizontal(line, x - viewport.left).coerceIn(0, polishDraft.length)
         return if (offset > 0 && offset < polishDraft.length && Character.isLowSurrogate(polishDraft[offset]) &&
             Character.isHighSurrogate(polishDraft[offset - 1])) offset - 1 else offset
-    }    private fun topModeFor(mode: KeyboardMode, options: List<KeyboardMode>): KeyboardMode =
-        if (mode in listOf(KeyboardMode.PINYIN, KeyboardMode.ENGLISH) && KeyboardMode.TEXT in options) KeyboardMode.TEXT else mode
+    }
+
+    private fun topModeFor(mode: KeyboardMode, options: List<KeyboardMode>): KeyboardMode =
+        if (mode in listOf(KeyboardMode.PINYIN, KeyboardMode.ENGLISH, KeyboardMode.SYMBOLS) && KeyboardMode.TEXT in options) KeyboardMode.TEXT else mode
     private fun isActive(state: VoiceUiState) = state == VoiceUiState.Listening
     /** Hit test with a small slop so fast, slightly-sliding taps still register. */
     private fun hitsWithSlop(box: RectF, x: Float, y: Float): Boolean {

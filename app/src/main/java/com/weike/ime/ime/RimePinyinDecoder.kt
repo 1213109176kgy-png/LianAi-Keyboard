@@ -320,7 +320,6 @@ class RimePinyinDecoder(context: Context) : PinyinDecoder {
         val rawComposition = context.input.ifBlank { context.composition.preedit.orEmpty() }
         val code = rawComposition.filter(Char::isDigit)
         val nineKey = Rime.getRimeStatus().schemaId == T9_SCHEMA_ID && code.isNotBlank()
-        if (!nineKey || !code.startsWith(spellingPrefix)) selectedSpelling = ""
         val preedit = context.composition.preedit.orEmpty().ifBlank { rawComposition }
         val overlay = overlayEntriesByInitial[rawComposition.firstOrNull()?.lowercaseChar()].orEmpty().asSequence()
             .filter { it.matches(compactPinyin(rawComposition)) }
@@ -335,7 +334,16 @@ class RimePinyinDecoder(context: Context) : PinyinDecoder {
         val annotated = (overlay + nativeOrdered).distinctBy { it.text }.take(MAX_CANDIDATES).map { candidate ->
             candidate.copy(reading = if (nineKey) readingForNineKey(candidate.text, code) else pinyinForDisplay(candidate.text))
         }
-        val options = if (nineKey) NineKeyComposition.spellingOptions(code, annotated.map { it.reading }) else emptyList()
+        val options = if (nineKey) {
+            NineKeyComposition.spellingOptions(code, annotated.map { it.reading })
+        } else if (rawComposition.isNotBlank()) {
+            annotated.map { it.reading.substringBefore(' ') }.filter(String::isNotBlank).distinct()
+        } else {
+            emptyList()
+        }
+        if (selectedSpelling !in options || (nineKey && !code.startsWith(spellingPrefix))) {
+            selectedSpelling = ""
+        }
         var filtered = if (selectedSpelling.isBlank()) annotated else annotated.filter {
             it.reading.substringBefore(' ').startsWith(selectedSpelling)
         }
